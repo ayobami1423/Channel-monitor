@@ -79,7 +79,6 @@ WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
 # {
 #   "streak": int,
 #   "pending_preparing": bool,
-#   "last_preparing_link": str | None,
 #   "prev_high_cancel_streak": int | None,
 # }
 channel_states = {}
@@ -92,7 +91,6 @@ def get_channel_state(chat_id: int) -> dict:
         channel_states[chat_id] = {
             "streak": 0,
             "pending_preparing": False,
-            "last_preparing_link": None,
             "prev_high_cancel_streak": None,
         }
     return channel_states[chat_id]
@@ -109,15 +107,28 @@ def classify_message(text: str) -> str | None:
     return None
 
 
-def build_message_link(chat, message_id: int) -> str:
-    if getattr(chat, "username", None):
-        return f"https://t.me/{chat.username}/{message_id}"
-    clean_id = str(chat.id).replace("-100", "")
-    return f"https://t.me/c/{clean_id}/{message_id}"
+def build_destination_link(sent_result: dict | None, fallback_chat_id: int) -> str | None:
+    """Builds a Telegram link from a Bot API sendMessage result object."""
+    if not isinstance(sent_result, dict):
+        return None
+    message_id = sent_result.get("message_id")
+    if not message_id:
+        return None
+    chat_info = sent_result.get("chat") or {}
+    username = chat_info.get("username")
+    if username:
+        return f"https://t.me/{username}/{message_id}"
+    raw_id = str(chat_info.get("id") or fallback_chat_id)
+    if raw_id.startswith("-100"):
+        clean_id = raw_id[4:]
+        return f"https://t.me/c/{clean_id}/{message_id}"
+    return None
 
 
-async def send_bot_notification(target_chat_id: int, text: str, label: str = "reset alert"):
-    """Sends a formatted notification via the bot to target_chat_id."""
+async def send_bot_notification(
+    target_chat_id: int, text: str, label: str = "reset alert"
+) -> dict | None:
+    """Sends a formatted notification via the bot to target_chat_id and returns result."""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -128,12 +139,15 @@ async def send_bot_notification(target_chat_id: int, text: str, label: str = "re
         try:
             resp = await http_client.post(url, json=payload)
             resp.raise_for_status()
+            data = resp.json()
             print(f"Sent {label} to destination {target_chat_id}", flush=True)
+            return data.get("result") if isinstance(data, dict) else None
         except Exception as e:
             print(
                 f"Failed to send {label} to {target_chat_id}: {e}",
                 flush=True,
             )
+            return None
 
 
 @client.on(events.NewMessage(chats=SOURCE_CHANNELS, incoming=None))
@@ -149,13 +163,11 @@ async def handle_message(event):
     chat_id = event.chat_id
     chat_title = getattr(chat, "title", str(chat_id))
     dest_chat_id = CHANNEL_MAP.get(chat_id)
-    msg_link = build_message_link(chat, event.id)
     now_wat = datetime.now(WAT_TZ).strftime("%I:%M %p")
     state = get_channel_state(chat_id)
 
     if msg_type == "preparing":
         state["pending_preparing"] = True
-        state["last_preparing_link"] = msg_link
         print(
             f"[{chat_title} | {chat_id}] SIGNAL PREPARING recorded (Current Streak: {state['streak']})",
             flush=True,
@@ -172,23 +184,53 @@ async def handle_message(event):
 
     elif msg_type == "cancelled":
         prev_streak = state["streak"]
-        prep_link = state["last_preparing_link"]
         state["streak"] = 0
         state["pending_preparing"] = False
-        state["last_preparing_link"] = None
 
-        base_alert = (
-            f"🛑 SIGNAL CANCELLED — STREAK RESET TO 0 🛑\n"
-            f"Channel: {chat_title}\n"
-            f"Time: {now_wat} WAT\n"
-            f"Previous Streak: {prev_streak} → 0\n"
-            f"🔗 Preparing Link: {prep_link or 'N/A'}\n"
-            f"🔗 Cancelled Link: {msg_link}"
-        )
-
+        dest_msg_link = "N/A"
         if dest_chat_id is not None:
-            print(base_alert, flush=True)
-            await send_bot_notification(dest_chat_id, base_alert, label="reset alert")
+            initial_alert = (
+                f"🛑 SIGNAL CANCELLED — STREAK RESET TO 0 🛑\n"
+                f"Channel: {chat_title}\n"
+                f"Time: {now_wat} WAT\n"
+                f"Previous Streak: {prev_streak} → 0\n"
+                f"🔗 Preparing Link: N/A\n"
+                f"🔗 Cancelled Link: N/A"
+            )
+            print(initial_alert, flush=True)
+            sent_result = await send_bot_notification(
+                dest_chat_id, initial_alert, label="reset alert"
+            )
+            built_link = build_destination_link(sent_result, dest_chat_id)
+            if built_link:
+                dest_msg_link = built_link
+                # Update the sent destination message so its own Cancelled Link points to itself
+                updated_alert = (
+                    f"🛑 SIGNAL CANCELLED — STREAK RESET TO 0 🛑\n"
+                    f"Channel: {chat_title}\n"
+                    f"Time: {now_wat} WAT\n"
+                    f"Previous Streak: {prev_streak} → 0\n"
+                    f"🔗 Preparing Link: N/A\n"
+                    f"🔗 Cancelled Link: {dest_msg_link}"
+                )
+                edit_url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
+                async with httpx.AsyncClient(timeout=15.0) as http_client:
+                    try:
+                        edit_resp = await http_client.post(
+                            edit_url,
+                            json={
+                                "chat_id": dest_chat_id,
+                                "message_id": sent_result["message_id"],
+                                "text": updated_alert,
+                                "disable_web_page_preview": True,
+                            },
+                        )
+                        edit_resp.raise_for_status()
+                    except Exception as e:
+                        print(
+                            f"Failed to update destination link for {dest_chat_id}: {e}",
+                            flush=True,
+                        )
         else:
             print(
                 f"[{chat_title} | {chat_id}] CANCELLED seen, but chat_id not found in CHANNEL_MAP",
@@ -203,8 +245,8 @@ async def handle_message(event):
                     f"Channel: {chat_title}\n"
                     f"Time: {now_wat} WAT\n"
                     f"Previous Streak: {prev_streak} → 0 (Prior High Cancel: {prior_high})\n"
-                    f"🔗 Preparing Link: {prep_link or 'N/A'}\n"
-                    f"🔗 Cancelled Link: {msg_link}"
+                    f"🔗 Preparing Link: N/A\n"
+                    f"🔗 Cancelled Link: {dest_msg_link}"
                 )
                 print(combo_alert, flush=True)
                 await send_bot_notification(
