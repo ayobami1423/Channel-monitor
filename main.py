@@ -34,10 +34,13 @@ SESSION_STRING = os.environ.get(
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsYKhB8-NA")
 
-# Minimum streak before cancellation that counts as a "high streak"
-MIN_ALERT_STREAK = int(os.environ.get("MIN_ALERT_STREAK", "3"))
+# Minimum previous streak (1 upward) required for a cancellation to count toward the alert
+MIN_STREAK_VALUE = int(os.environ.get("MIN_STREAK_VALUE", "1"))
 
-# Numeric chat ID for back-to-back high-streak cancellation alerts
+# Number of qualifying cancellations in a row required to trigger the alert
+TARGET_CANCEL_COUNT = int(os.environ.get("TARGET_CANCEL_COUNT", "7"))
+
+# Numeric chat ID for the streak-count alert
 _raw_alert_chat_id = os.environ.get("ALERT_CHAT_ID", "6677697222").strip()
 ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
 
@@ -79,7 +82,7 @@ WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
 # {
 #   "streak": int,
 #   "pending_preparing": bool,
-#   "prev_high_cancel_streak": int | None,
+#   "cancel_run_count": int,
 # }
 channel_states = {}
 
@@ -91,7 +94,7 @@ def get_channel_state(chat_id: int) -> dict:
         channel_states[chat_id] = {
             "streak": 0,
             "pending_preparing": False,
-            "prev_high_cancel_streak": None,
+            "cancel_run_count": 0,
         }
     return channel_states[chat_id]
 
@@ -204,7 +207,6 @@ async def handle_message(event):
             built_link = build_destination_link(sent_result, dest_chat_id)
             if built_link:
                 dest_msg_link = built_link
-                # Update the sent destination message so its own Cancelled Link points to itself
                 updated_alert = (
                     f"🛑 SIGNAL CANCELLED — STREAK RESET TO 0 🛑\n"
                     f"Channel: {chat_title}\n"
@@ -237,28 +239,30 @@ async def handle_message(event):
                 flush=True,
             )
 
-        prior_high = state["prev_high_cancel_streak"]
-        if prev_streak >= MIN_ALERT_STREAK:
-            if prior_high is not None:
-                combo_alert = (
-                    f"🚨 BACK-TO-BACK HIGH STREAK CANCELLED (2x IN A ROW) 🚨\n"
+        if prev_streak >= MIN_STREAK_VALUE:
+            state["cancel_run_count"] += 1
+            print(
+                f"[{chat_title} | {chat_id}] Qualifying cancel count (1 upward): {state['cancel_run_count']}/{TARGET_CANCEL_COUNT}",
+                flush=True,
+            )
+            if state["cancel_run_count"] >= TARGET_CANCEL_COUNT:
+                count_alert = (
+                    f"🚨 STREAK CANCEL COUNT REACHED {TARGET_CANCEL_COUNT} 🚨\n"
                     f"Channel: {chat_title}\n"
                     f"Time: {now_wat} WAT\n"
-                    f"Previous Streak: {prev_streak} → 0 (Prior High Cancel: {prior_high})\n"
+                    f"Previous Streak: {prev_streak} → 0\n"
                     f"🔗 Preparing Link: N/A\n"
                     f"🔗 Cancelled Link: {dest_msg_link}"
                 )
-                print(combo_alert, flush=True)
+                print(count_alert, flush=True)
                 await send_bot_notification(
                     ALERT_CHAT_ID,
-                    combo_alert,
-                    label=f"back-to-back high-streak ({prior_high} & {prev_streak}) alert",
+                    count_alert,
+                    label=f"cancel-count-{TARGET_CANCEL_COUNT} alert",
                 )
-                state["prev_high_cancel_streak"] = None
-            else:
-                state["prev_high_cancel_streak"] = prev_streak
+                state["cancel_run_count"] = 0
         else:
-            state["prev_high_cancel_streak"] = None
+            state["cancel_run_count"] = 0
 
 
 async def main():
