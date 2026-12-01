@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import os
+import re
 from threading import Thread
 from flask import Flask
 import httpx
@@ -34,17 +35,17 @@ SESSION_STRING = os.environ.get(
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsYKhB8-NA")
 
-# Minimum previous streak (1 upward) required for a cancellation to count toward the alert
-MIN_STREAK_VALUE = int(os.environ.get("MIN_STREAK_VALUE", "1"))
+# Minimum Martingale step (2 upward) that counts toward the alert
+MIN_MARTINGALE_STEP = int(os.environ.get("MIN_MARTINGALE_STEP", "2"))
 
-# Number of qualifying cancellations in a row required to trigger the alert
-TARGET_CANCEL_COUNT = int(os.environ.get("TARGET_CANCEL_COUNT", "7"))
+# Consecutive Martingale 2+ wins required on a source channel to trigger the alert
+TARGET_M2_STREAK = int(os.environ.get("TARGET_M2_STREAK", "4"))
 
-# Numeric chat ID for the streak-count alert
+# Numeric chat ID for Martingale 2+ streak alerts
 _raw_alert_chat_id = os.environ.get("ALERT_CHAT_ID", "6677697222").strip()
 ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
 
-# Map each of the 10 monitored channels to its own destination channel ID
+# Map each of the 10 monitored source channels to its destination channel ID
 CHANNEL_MAP = {
     -1003955016580: -1004317753374,
     -1004323860533: -1004495186035,
@@ -60,78 +61,44 @@ CHANNEL_MAP = {
 
 SOURCE_CHANNELS = list(CHANNEL_MAP.keys())
 
-PREPARING_BLOCK = """🚨 ATTENTION! SIGNAL PREPARING 🚨
-
-⏰ Entry opportunity approaching...
-🔍 Waiting for confirmation...
-
-🎁 PROMO CODE: LUX10
-💰 Use code to earn bonus!"""
-
-CANCELLED_BLOCK = """❌ SIGNAL CANCELLED
-
-🔄 Analysis continuing...
-⏳ Waiting for new signal..."""
-
-CONFIRMED_HEADER = "✅ SIGNAL CONFIRMED! 🚀"
-CONFIRMED_FOOTER = "⚠️ MAXIMUM 5 MARTINGALES"
-
 WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
 
-# Per-channel state:
-# {
-#   "streak": int,
-#   "pending_preparing": bool,
-#   "cancel_run_count": int,
-# }
-channel_states = {}
+# Per-source-channel consecutive Martingale 2+ win count
+m2_streak_by_channel: dict[int, int] = {}
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 
-def get_channel_state(chat_id: int) -> dict:
-    if chat_id not in channel_states:
-        channel_states[chat_id] = {
-            "streak": 0,
-            "pending_preparing": False,
-            "cancel_run_count": 0,
-        }
-    return channel_states[chat_id]
-
-
-def classify_message(text: str) -> str | None:
-    """Returns 'preparing', 'confirmed', 'cancelled', or None for any other message."""
-    if PREPARING_BLOCK in text:
-        return "preparing"
-    if CANCELLED_BLOCK in text:
-        return "cancelled"
-    if CONFIRMED_HEADER in text and CONFIRMED_FOOTER in text:
-        return "confirmed"
+def parse_win_kind(text: str) -> tuple[str, int | None] | None:
+    """
+    Returns ('direct', None) for WIN (DIRECT),
+    ('martingale', step_int) for WIN (MARTINGALE <N>),
+    or None for any message that is not a win message.
+    """
+    if "YOU WON!" not in text and "MEGA WIN!" not in text:
+        return None
+    if "(WIN (DIRECT))" in text:
+        return ("direct", None)
+    match = re.search(r"\(WIN \(MARTINGALE\s+(\d+)\)\)", text)
+    if match:
+        return ("martingale", int(match.group(1)))
     return None
 
 
-def build_destination_link(sent_result: dict | None, fallback_chat_id: int) -> str | None:
-    """Builds a Telegram link from a Bot API sendMessage result object."""
-    if not isinstance(sent_result, dict):
-        return None
-    message_id = sent_result.get("message_id")
-    if not message_id:
-        return None
-    chat_info = sent_result.get("chat") or {}
-    username = chat_info.get("username")
-    if username:
-        return f"https://t.me/{username}/{message_id}"
-    raw_id = str(chat_info.get("id") or fallback_chat_id)
-    if raw_id.startswith("-100"):
-        clean_id = raw_id[4:]
-        return f"https://t.me/c/{clean_id}/{message_id}"
-    return None
+def extract_result_multiplier(text: str) -> str:
+    match = re.search(r"Result:\s*([0-9]+(?:\.[0-9]+)?x)", text)
+    return match.group(1) if match else "N/A"
 
 
-async def send_bot_notification(
-    target_chat_id: int, text: str, label: str = "reset alert"
-) -> dict | None:
-    """Sends a formatted notification via the bot to target_chat_id and returns result."""
+def build_message_link(chat, message_id: int) -> str:
+    if getattr(chat, "username", None):
+        return f"https://t.me/{chat.username}/{message_id}"
+    clean_id = str(chat.id).replace("-100", "")
+    return f"https://t.me/c/{clean_id}/{message_id}"
+
+
+async def send_bot_notification(target_chat_id: int, text: str, label: str = "alert"):
+    """Sends a formatted notification via the bot to target_chat_id."""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -142,127 +109,62 @@ async def send_bot_notification(
         try:
             resp = await http_client.post(url, json=payload)
             resp.raise_for_status()
-            data = resp.json()
-            print(f"Sent {label} to destination {target_chat_id}", flush=True)
-            return data.get("result") if isinstance(data, dict) else None
+            print(f"Sent {label} to {target_chat_id}", flush=True)
         except Exception as e:
-            print(
-                f"Failed to send {label} to {target_chat_id}: {e}",
-                flush=True,
-            )
-            return None
+            print(f"Failed to send {label} to {target_chat_id}: {e}", flush=True)
 
 
 @client.on(events.NewMessage(chats=SOURCE_CHANNELS, incoming=None))
 async def handle_message(event):
     message_text = (event.raw_text or "").strip()
-    msg_type = classify_message(message_text)
+    win_info = parse_win_kind(message_text)
 
-    # Ignore every message except PREPARING, CONFIRMED, and CANCELLED
-    if msg_type is None:
+    # Ignore every message except WIN (DIRECT) and WIN (MARTINGALE <N>)
+    if win_info is None:
         return
 
     chat = await event.get_chat()
     chat_id = event.chat_id
     chat_title = getattr(chat, "title", str(chat_id))
-    dest_chat_id = CHANNEL_MAP.get(chat_id)
+    msg_link = build_message_link(chat, event.id)
     now_wat = datetime.now(WAT_TZ).strftime("%I:%M %p")
-    state = get_channel_state(chat_id)
+    result_mult = extract_result_multiplier(message_text)
+    win_type, mg_step = win_info
 
-    if msg_type == "preparing":
-        state["pending_preparing"] = True
+    # Direct win or Martingale 1 breaks the Martingale 2+ streak
+    if win_type == "direct" or (mg_step is not None and mg_step < MIN_MARTINGALE_STEP):
+        m2_streak_by_channel[chat_id] = 0
         print(
-            f"[{chat_title} | {chat_id}] SIGNAL PREPARING recorded (Current Streak: {state['streak']})",
+            f"[{chat_title} | {chat_id}] {win_type.upper()}{f' {mg_step}' if mg_step else ''} "
+            f"({result_mult}) -> M2+ streak reset to 0",
             flush=True,
         )
+        return
 
-    elif msg_type == "confirmed":
-        if state["pending_preparing"]:
-            state["streak"] += 1
-            state["pending_preparing"] = False
-            print(
-                f"[{chat_title} | {chat_id}] SIGNAL CONFIRMED -> Streak is now {state['streak']} (no alert sent)",
-                flush=True,
-            )
+    # Martingale 2 or above
+    current_streak = m2_streak_by_channel.get(chat_id, 0) + 1
+    m2_streak_by_channel[chat_id] = current_streak
+    print(
+        f"[{chat_title} | {chat_id}] MARTINGALE {mg_step} ({result_mult}) "
+        f"-> M2+ streak: {current_streak}/{TARGET_M2_STREAK}",
+        flush=True,
+    )
 
-    elif msg_type == "cancelled":
-        prev_streak = state["streak"]
-        state["streak"] = 0
-        state["pending_preparing"] = False
-
-        dest_msg_link = "N/A"
-        if dest_chat_id is not None:
-            initial_alert = (
-                f"🛑 SIGNAL CANCELLED — STREAK RESET TO 0 🛑\n"
-                f"Channel: {chat_title}\n"
-                f"Time: {now_wat} WAT\n"
-                f"Previous Streak: {prev_streak} → 0\n"
-                f"🔗 Preparing Link: N/A\n"
-                f"🔗 Cancelled Link: N/A"
-            )
-            print(initial_alert, flush=True)
-            sent_result = await send_bot_notification(
-                dest_chat_id, initial_alert, label="reset alert"
-            )
-            built_link = build_destination_link(sent_result, dest_chat_id)
-            if built_link:
-                dest_msg_link = built_link
-                updated_alert = (
-                    f"🛑 SIGNAL CANCELLED — STREAK RESET TO 0 🛑\n"
-                    f"Channel: {chat_title}\n"
-                    f"Time: {now_wat} WAT\n"
-                    f"Previous Streak: {prev_streak} → 0\n"
-                    f"🔗 Preparing Link: N/A\n"
-                    f"🔗 Cancelled Link: {dest_msg_link}"
-                )
-                edit_url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
-                async with httpx.AsyncClient(timeout=15.0) as http_client:
-                    try:
-                        edit_resp = await http_client.post(
-                            edit_url,
-                            json={
-                                "chat_id": dest_chat_id,
-                                "message_id": sent_result["message_id"],
-                                "text": updated_alert,
-                                "disable_web_page_preview": True,
-                            },
-                        )
-                        edit_resp.raise_for_status()
-                    except Exception as e:
-                        print(
-                            f"Failed to update destination link for {dest_chat_id}: {e}",
-                            flush=True,
-                        )
-        else:
-            print(
-                f"[{chat_title} | {chat_id}] CANCELLED seen, but chat_id not found in CHANNEL_MAP",
-                flush=True,
-            )
-
-        if prev_streak >= MIN_STREAK_VALUE:
-            state["cancel_run_count"] += 1
-            print(
-                f"[{chat_title} | {chat_id}] Qualifying cancel count (1 upward): {state['cancel_run_count']}/{TARGET_CANCEL_COUNT}",
-                flush=True,
-            )
-            if state["cancel_run_count"] >= TARGET_CANCEL_COUNT:
-                count_alert = (
-                    f"🚨 STREAK CANCEL COUNT REACHED {TARGET_CANCEL_COUNT} 🚨\n"
-                    f"Channel: {chat_title}\n"
-                    f"Time: {now_wat} WAT\n"
-                    f"Previous Streak: {prev_streak} → 0\n"
-                    f"🔗 Preparing Link: N/A\n"
-                    f"🔗 Cancelled Link: {dest_msg_link}"
-                )
-                print(count_alert, flush=True)
-                await send_bot_notification(
-                    ALERT_CHAT_ID,
-                    count_alert,
-                    label=f"cancel-count-{TARGET_CANCEL_COUNT} alert",
-                )
-                state["cancel_run_count"] = 0
-        else:
-            state["cancel_run_count"] = 0
+    if current_streak >= TARGET_M2_STREAK:
+        alert_text = (
+            f"🚨 {TARGET_M2_STREAK} MARTINGALE {MIN_MARTINGALE_STEP}+ IN A ROW 🚨\n"
+            f"Channel: {chat_title}\n"
+            f"Time: {now_wat} WAT\n"
+            f"Latest Win: MARTINGALE {mg_step} ({result_mult})\n"
+            f"🔗 Source Link: {msg_link}"
+        )
+        print(alert_text, flush=True)
+        await send_bot_notification(
+            ALERT_CHAT_ID,
+            alert_text,
+            label=f"M{MIN_MARTINGALE_STEP}+ streak ({current_streak}) alert",
+        )
+        m2_streak_by_channel[chat_id] = 0
 
 
 async def main():
@@ -273,7 +175,8 @@ async def main():
             "SESSION_STRING is invalid or expired. Generate a new StringSession and redeploy."
         )
     print(
-        "Userbot authorized: tracking streaks silently and routing reset alerts per channel (WAT)...",
+        f"Userbot authorized: tracking Martingale {MIN_MARTINGALE_STEP}+ streaks "
+        f"(alert at {TARGET_M2_STREAK} in a row) per source channel (WAT)...",
         flush=True,
     )
     await client.run_until_disconnected()
