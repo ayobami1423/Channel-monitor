@@ -39,7 +39,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsY
 MIN_MARTINGALE_STEP = int(os.environ.get("MIN_MARTINGALE_STEP", "2"))
 
 # Consecutive Martingale 2+ wins required on a source channel to trigger the alert
-TARGET_M2_STREAK = int(os.environ.get("TARGET_M2_STREAK", "4"))
+TARGET_M2_STREAK = int(os.environ.get("TARGET_M2_STREAK", "2"))
 
 # Numeric chat ID for Martingale 2+ streak alerts
 _raw_alert_chat_id = os.environ.get("ALERT_CHAT_ID", "6677697222").strip()
