@@ -67,7 +67,7 @@ WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
 # {
 #   "streak": int,
 #   "waiting_for_reset": bool,    # True after completing a 2x M2+ pair until Direct or M1 arrives
-#   "first_pair_seen": bool,      # False = skip 1st 2x pair in cycle; True = alert on 2nd 2x pair, then flip back
+#   "first_pair_seen": bool,      # False = Cycle 1 (skip 2x pair); True = Cycle 2 (alert on 2x pair)
 # }
 channel_m2_state: dict[int, dict] = {}
 
@@ -147,15 +147,25 @@ async def handle_message(event):
     win_type, mg_step = win_info
     state = get_channel_m2_state(chat_id)
 
-    # Direct win or Martingale 1 resets streak and unlocks counting for future Martingale 2+ wins
+    # Direct win or Martingale 1 resets streak and unlocks counting
     if win_type == "direct" or (mg_step is not None and mg_step < MIN_MARTINGALE_STEP):
+        had_partial_cycle_two = state["first_pair_seen"] and state["streak"] > 0
         state["streak"] = 0
         state["waiting_for_reset"] = False
-        print(
-            f"[{chat_title} | {chat_id}] {win_type.upper()}{f' {mg_step}' if mg_step else ''} "
-            f"({result_mult}) -> M2+ streak reset to 0 and unlocked (next_pair_is_alert={state['first_pair_seen']})",
-            flush=True,
-        )
+        if had_partial_cycle_two:
+            # 2nd cycle had only partial M2+ streak before Direct/M1 -> restart from Cycle 1
+            state["first_pair_seen"] = False
+            print(
+                f"[{chat_title} | {chat_id}] {win_type.upper()}{f' {mg_step}' if mg_step else ''} "
+                f"({result_mult}) after partial 2nd-cycle streak -> reset to Cycle 1",
+                flush=True,
+            )
+        else:
+            print(
+                f"[{chat_title} | {chat_id}] {win_type.upper()}{f' {mg_step}' if mg_step else ''} "
+                f"({result_mult}) -> M2+ streak reset to 0 and unlocked (cycle={'2nd' if state['first_pair_seen'] else '1st'})",
+                flush=True,
+            )
         return
 
     # Martingale 2 or above: if already completed a pair in this window, wait for Direct or Martingale 1
@@ -171,7 +181,7 @@ async def handle_message(event):
     current_streak = state["streak"]
     print(
         f"[{chat_title} | {chat_id}] MARTINGALE {mg_step} ({result_mult}) "
-        f"-> M2+ streak: {current_streak}/{TARGET_M2_STREAK}",
+        f"-> M2+ streak: {current_streak}/{TARGET_M2_STREAK} (cycle={'2nd' if state['first_pair_seen'] else '1st'})",
         flush=True,
     )
 
@@ -180,15 +190,15 @@ async def handle_message(event):
         state["waiting_for_reset"] = True
 
         if not state["first_pair_seen"]:
-            # 1st cycle pair: skip alert, wait for Direct/M1 reset, then alert on 2nd cycle pair
+            # 1st cycle pair complete: skip alert, wait for Direct/M1 reset, then enter 2nd cycle
             state["first_pair_seen"] = True
             print(
-                f"[{chat_title} | {chat_id}] 1st-cycle {TARGET_M2_STREAK}x M2+ pair skipped "
-                f"-> waiting for DIRECT/M1 reset; 2nd cycle will alert",
+                f"[{chat_title} | {chat_id}] 1st-cycle {TARGET_M2_STREAK}x M2+ pair complete (no alert) "
+                f"-> waiting for DIRECT/M1 reset",
                 flush=True,
             )
         else:
-            # 2nd cycle pair after reset: send alert and flip back to 1st-cycle for the next round
+            # 2nd cycle pair complete: send alert and restart from Cycle 1
             alert_text = (
                 f"🚨 2ND-CYCLE {TARGET_M2_STREAK}x MARTINGALE {MIN_MARTINGALE_STEP}+ ALERT 🚨\n"
                 f"Channel: {chat_title}\n"
@@ -213,8 +223,8 @@ async def main():
             "SESSION_STRING is invalid or expired. Generate a new StringSession and redeploy."
         )
     print(
-        f"Userbot authorized: alternating {TARGET_M2_STREAK}x M{MIN_MARTINGALE_STEP}+ cycles "
-        f"(skip 1st cycle -> alert on 2nd cycle after Direct/M1 reset) per source channel (WAT)...",
+        f"Userbot authorized: tracking {TARGET_M2_STREAK}x M{MIN_MARTINGALE_STEP}+ cycles "
+        f"(skip 1st -> alert on 2nd; partial 2nd followed by Direct/M1 resets to 1st) per source channel (WAT)...",
         flush=True,
     )
     await client.run_until_disconnected()
