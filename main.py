@@ -35,10 +35,10 @@ SESSION_STRING = os.environ.get(
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsYKhB8-NA")
 
-# Minimum Martingale step (2 upward) that counts toward the streak
+# Minimum Martingale step (2 upward) that counts toward the alert
 MIN_MARTINGALE_STEP = int(os.environ.get("MIN_MARTINGALE_STEP", "2"))
 
-# Consecutive Martingale 2+ wins required per cycle
+# Consecutive Martingale 2+ wins required on a source channel to trigger the alert
 TARGET_M2_STREAK = int(os.environ.get("TARGET_M2_STREAK", "2"))
 
 # Numeric chat ID for Martingale 2+ streak alerts
@@ -63,34 +63,19 @@ SOURCE_CHANNELS = list(CHANNEL_MAP.keys())
 
 WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
 
-# Per-source-channel tracking:
-# {
-#   "streak": int,
-#   "waiting_for_reset": bool,    # True after completing a 2x M2+ pair until Direct or M1 arrives
-#   "first_pair_seen": bool,      # False = Cycle 1 (skip 2x pair); True = Cycle 2 (alert on 2x pair)
-# }
-channel_m2_state: dict[int, dict] = {}
+# Per-source-channel consecutive Martingale 2+ win count
+m2_streak_by_channel: dict[int, int] = {}
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 
-def get_channel_m2_state(chat_id: int) -> dict:
-    if chat_id not in channel_m2_state:
-        channel_m2_state[chat_id] = {
-            "streak": 0,
-            "waiting_for_reset": False,
-            "first_pair_seen": False,
-        }
-    return channel_m2_state[chat_id]
-
-
 def parse_win_kind(text: str) -> tuple[str, int | None] | None:
     """
-    Ignore every message except result messages with WIN (DIRECT) or WIN (MARTINGALE <N>).
+    Returns ('direct', None) for WIN (DIRECT),
+    ('martingale', step_int) for WIN (MARTINGALE <N>),
+    or None for any message that is not a win message.
     """
     if "YOU WON!" not in text and "MEGA WIN!" not in text:
-        return None
-    if "Result:" not in text:
         return None
     if "(WIN (DIRECT))" in text:
         return ("direct", None)
@@ -134,7 +119,7 @@ async def handle_message(event):
     message_text = (event.raw_text or "").strip()
     win_info = parse_win_kind(message_text)
 
-    # Ignore every message except result messages
+    # Ignore every message except WIN (DIRECT) and WIN (MARTINGALE <N>)
     if win_info is None:
         return
 
@@ -145,74 +130,41 @@ async def handle_message(event):
     now_wat = datetime.now(WAT_TZ).strftime("%I:%M %p")
     result_mult = extract_result_multiplier(message_text)
     win_type, mg_step = win_info
-    state = get_channel_m2_state(chat_id)
 
-    # Direct win or Martingale 1 resets streak and unlocks counting
+    # Direct win or Martingale 1 breaks the Martingale 2+ streak
     if win_type == "direct" or (mg_step is not None and mg_step < MIN_MARTINGALE_STEP):
-        had_partial_cycle_two = state["first_pair_seen"] and state["streak"] > 0
-        state["streak"] = 0
-        state["waiting_for_reset"] = False
-        if had_partial_cycle_two:
-            # 2nd cycle had only partial M2+ streak before Direct/M1 -> restart from Cycle 1
-            state["first_pair_seen"] = False
-            print(
-                f"[{chat_title} | {chat_id}] {win_type.upper()}{f' {mg_step}' if mg_step else ''} "
-                f"({result_mult}) after partial 2nd-cycle streak -> reset to Cycle 1",
-                flush=True,
-            )
-        else:
-            print(
-                f"[{chat_title} | {chat_id}] {win_type.upper()}{f' {mg_step}' if mg_step else ''} "
-                f"({result_mult}) -> M2+ streak reset to 0 and unlocked (cycle={'2nd' if state['first_pair_seen'] else '1st'})",
-                flush=True,
-            )
-        return
-
-    # Martingale 2 or above: if already completed a pair in this window, wait for Direct or Martingale 1
-    if state["waiting_for_reset"]:
+        m2_streak_by_channel[chat_id] = 0
         print(
-            f"[{chat_title} | {chat_id}] MARTINGALE {mg_step} ({result_mult}) "
-            f"-> waiting for a DIRECT win or MARTINGALE 1 before counting again",
+            f"[{chat_title} | {chat_id}] {win_type.upper()}{f' {mg_step}' if mg_step else ''} "
+            f"({result_mult}) -> M2+ streak reset to 0",
             flush=True,
         )
         return
 
-    state["streak"] += 1
-    current_streak = state["streak"]
+    # Martingale 2 or above
+    current_streak = m2_streak_by_channel.get(chat_id, 0) + 1
+    m2_streak_by_channel[chat_id] = current_streak
     print(
         f"[{chat_title} | {chat_id}] MARTINGALE {mg_step} ({result_mult}) "
-        f"-> M2+ streak: {current_streak}/{TARGET_M2_STREAK} (cycle={'2nd' if state['first_pair_seen'] else '1st'})",
+        f"-> M2+ streak: {current_streak}/{TARGET_M2_STREAK}",
         flush=True,
     )
 
     if current_streak >= TARGET_M2_STREAK:
-        state["streak"] = 0
-        state["waiting_for_reset"] = True
-
-        if not state["first_pair_seen"]:
-            # 1st cycle pair complete: skip alert, wait for Direct/M1 reset, then enter 2nd cycle
-            state["first_pair_seen"] = True
-            print(
-                f"[{chat_title} | {chat_id}] 1st-cycle {TARGET_M2_STREAK}x M2+ pair complete (no alert) "
-                f"-> waiting for DIRECT/M1 reset",
-                flush=True,
-            )
-        else:
-            # 2nd cycle pair complete: send alert and restart from Cycle 1
-            alert_text = (
-                f"🚨 2ND-CYCLE {TARGET_M2_STREAK}x MARTINGALE {MIN_MARTINGALE_STEP}+ ALERT 🚨\n"
-                f"Channel: {chat_title}\n"
-                f"Time: {now_wat} WAT\n"
-                f"Latest Win: MARTINGALE {mg_step} ({result_mult})\n"
-                f"🔗 Source Link: {msg_link}"
-            )
-            print(alert_text, flush=True)
-            await send_bot_notification(
-                ALERT_CHAT_ID,
-                alert_text,
-                label=f"2nd-cycle M{MIN_MARTINGALE_STEP}+ pair alert",
-            )
-            state["first_pair_seen"] = False
+        alert_text = (
+            f"🚨 {TARGET_M2_STREAK} MARTINGALE {MIN_MARTINGALE_STEP}+ IN A ROW 🚨\n"
+            f"Channel: {chat_title}\n"
+            f"Time: {now_wat} WAT\n"
+            f"Latest Win: MARTINGALE {mg_step} ({result_mult})\n"
+            f"🔗 Source Link: {msg_link}"
+        )
+        print(alert_text, flush=True)
+        await send_bot_notification(
+            ALERT_CHAT_ID,
+            alert_text,
+            label=f"M{MIN_MARTINGALE_STEP}+ streak ({current_streak}) alert",
+        )
+        m2_streak_by_channel[chat_id] = 0
 
 
 async def main():
@@ -223,8 +175,8 @@ async def main():
             "SESSION_STRING is invalid or expired. Generate a new StringSession and redeploy."
         )
     print(
-        f"Userbot authorized: tracking {TARGET_M2_STREAK}x M{MIN_MARTINGALE_STEP}+ cycles "
-        f"(skip 1st -> alert on 2nd; partial 2nd followed by Direct/M1 resets to 1st) per source channel (WAT)...",
+        f"Userbot authorized: tracking Martingale {MIN_MARTINGALE_STEP}+ streaks "
+        f"(alert at {TARGET_M2_STREAK} in a row) per source channel (WAT)...",
         flush=True,
     )
     await client.run_until_disconnected()
