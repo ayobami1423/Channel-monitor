@@ -7,6 +7,7 @@ import re
 from threading import Thread
 import traceback
 from flask import Flask
+import httpx
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
@@ -35,16 +36,23 @@ SESSION_STRING = os.environ.get(
     "1BJWap1sBu1pGpyWbxEuPvpEDGQRfxUEK8tHampQFUJIY41b0tWFhKEvFsrd1JgLxIdM97rIOYAhbATkTH3l0Y0yi0_3Q-4V1CPNHm1OhBChrmsSrxFViSmjIeGl59nAxshF_ej8W66V8Hr_67sz39hxXSv1NGY3zD_gl36oYd7R2VPpKQBhgtwrSJ_YSI9Fb03SFRF80X6bWjeysARtKpHu_w0S1x3x3cnHoU8CXM4gM6G4djycoo1TMQue4p-FUTS2oYm5fhYVKhJE2hvk_77NFDn5OfNZM4ROB066cj0emQFCMYQwYtavITErNo0-vgSCViGkY7anoFvGj1pZt3klwEqGj4Y8=",
 )
 
-# Number of past messages to scan per source channel on startup
-HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "300"))
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsYKhB8-NA")
 
-# Rolling window of recent win outcomes kept per channel
-MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "500"))
+_raw_alert_chat_id = os.environ.get("ALERT_CHAT_ID", "6677697222").strip()
+ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
+
+# Where to post: "dest_channel" (each mapped destination), "alert_chat", or "both"
+PREDICTION_TARGET = os.environ.get("PREDICTION_TARGET", "dest_channel").strip().lower()
+
+# "false" = post every win prediction right away; "true" = only post when predicted next win is DIRECT
+POST_ONLY_DIRECT = os.environ.get("POST_ONLY_DIRECT", "false").strip().lower() == "true"
 
 # "weighted" (probability-weighted pick) or "top" (highest probability pick)
 PREDICTION_MODE = os.environ.get("PREDICTION_MODE", "weighted").strip().lower()
 
-# Map each of the 10 monitored source channels to its destination channel ID
+HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "300"))
+MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "500"))
+
 CHANNEL_MAP = {
     -1003955016580: -1004317753374,
     -1004323860533: -1004495186035,
@@ -63,19 +71,17 @@ OUTCOME_LABELS = ["DIRECT", "M1", "M2", "M3", "M4", "M5"]
 
 WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
 
-# Rolling outcome history per source channel (oldest -> newest)
 channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
+chat_title_cache: dict[int, str] = {}
+chat_username_cache: dict[int, str | None] = {}
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+http_client = httpx.AsyncClient(timeout=10.0)
 
 
 def parse_outcome(text: str) -> str | None:
-    """
-    Extracts win outcome ('DIRECT', 'M1'..'M5') from result messages.
-    Ignores all non-win messages.
-    """
     if not text:
         return None
     if "YOU WON!" not in text and "MEGA WIN!" not in text:
@@ -93,10 +99,10 @@ def extract_result_multiplier(text: str) -> str:
     return match.group(1) if match else "N/A"
 
 
-def build_message_link(chat, message_id: int) -> str:
-    if getattr(chat, "username", None):
-        return f"https://t.me/{chat.username}/{message_id}"
-    clean_id = str(chat.id).replace("-100", "")
+def build_message_link(chat_id: int, username: str | None, message_id: int) -> str:
+    if username:
+        return f"https://t.me/{username}/{message_id}"
+    clean_id = str(chat_id).replace("-100", "")
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
@@ -128,10 +134,9 @@ def predict_next_outcome(chat_id: int) -> tuple[str, dict[str, float], int]:
 
     local_probs = compute_transition_probs(local_seq, last_outcome)
 
-    # Global transition pool across all 10 source channels
     global_weighted: Counter[str] = Counter()
     total_global_samples = 0
-    for cid, hist in channel_history.items():
+    for _, hist in channel_history.items():
         seq = list(hist)
         if len(seq) < 2:
             continue
@@ -170,17 +175,28 @@ def format_outcome_name(code: str) -> str:
     return "DIRECT" if code == "DIRECT" else f"MARTINGALE {code[1:]}"
 
 
-async def send_to_destination(dest_chat_id: int, text: str):
+async def send_as_bot(target_chat_id: int, text: str):
+    """Posts from the Telegram bot (BOT_TOKEN), not your personal user account."""
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": target_chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
     try:
-        dest_entity = await client.get_entity(dest_chat_id)
-        await client.send_message(dest_entity, text, link_preview=False)
-        print(f"Sent DIRECT prediction to destination {dest_chat_id}", flush=True)
+        resp = await http_client.post(url, json=payload)
+        if resp.status_code != 200:
+            print(
+                f"Bot API rejected send to {target_chat_id} ({resp.status_code}): {resp.text}",
+                flush=True,
+            )
+        else:
+            print(f"Bot sent prediction to {target_chat_id}", flush=True)
     except Exception as e:
-        print(f"Failed to send to destination {dest_chat_id}: {e}", flush=True)
+        print(f"Failed bot send to {target_chat_id}: {e}", flush=True)
 
 
 async def preload_channel_histories():
-    """Fetches older win messages from all 10 source channels before live tracking starts."""
     print(
         f"Scanning up to {HISTORY_SCAN_LIMIT} past messages per source channel...",
         flush=True,
@@ -189,6 +205,8 @@ async def preload_channel_histories():
         loaded: list[str] = []
         try:
             entity = await client.get_entity(chat_id)
+            chat_title_cache[chat_id] = getattr(entity, "title", str(chat_id))
+            chat_username_cache[chat_id] = getattr(entity, "username", None)
             async for msg in client.iter_messages(entity, limit=HISTORY_SCAN_LIMIT):
                 outcome = parse_outcome(msg.raw_text or "")
                 if outcome:
@@ -196,12 +214,14 @@ async def preload_channel_histories():
             loaded.reverse()
             channel_history[chat_id].extend(loaded)
             print(
-                f"Preloaded {len(loaded)} historical wins for channel {chat_id}",
+                f"Preloaded {len(loaded)} wins for [{chat_title_cache[chat_id]} | {chat_id}]",
                 flush=True,
             )
         except Exception as e:
+            chat_title_cache.setdefault(chat_id, str(chat_id))
+            chat_username_cache.setdefault(chat_id, None)
             print(f"Could not preload history for {chat_id}: {e}", flush=True)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.15)
 
 
 @client.on(events.NewMessage(chats=SOURCE_CHANNELS, incoming=None))
@@ -213,10 +233,10 @@ async def handle_message(event):
         if outcome is None:
             return
 
-        chat = await event.get_chat()
         chat_id = event.chat_id
-        chat_title = getattr(chat, "title", str(chat_id))
-        msg_link = build_message_link(chat, event.id)
+        chat_title = chat_title_cache.get(chat_id) or str(chat_id)
+        username = chat_username_cache.get(chat_id)
+        msg_link = build_message_link(chat_id, username, event.id)
         now_wat = datetime.now(WAT_TZ).strftime("%I:%M %p")
         result_mult = extract_result_multiplier(message_text)
 
@@ -225,16 +245,11 @@ async def handle_message(event):
 
         print(
             f"[{chat_title} | {chat_id}] Win={outcome} ({result_mult}) -> "
-            f"Picked prediction: {best_code} ({probs[best_code]}%)",
+            f"Picked: {best_code} ({probs[best_code]}%)",
             flush=True,
         )
 
-        # Only post to the destination channel when the picked prediction is DIRECT
-        if best_code != "DIRECT":
-            return
-
-        dest_chat_id = CHANNEL_MAP.get(chat_id)
-        if not dest_chat_id:
+        if POST_ONLY_DIRECT and best_code != "DIRECT":
             return
 
         sorted_probs = sorted(probs.items(), key=lambda x: x[1], reverse=True)
@@ -244,7 +259,7 @@ async def handle_message(event):
         recent_5 = " → ".join(list(channel_history[chat_id])[-5:])
 
         prediction_text = (
-            f"🎯 PREDICTED NEXT WIN: DIRECT ({probs['DIRECT']}%)\n"
+            f"🔮 PREDICTED NEXT WIN: {format_outcome_name(best_code)} ({probs[best_code]}%)\n"
             f"Channel: {chat_title}\n"
             f"Time: {now_wat} WAT\n"
             f"Latest Win: {format_outcome_name(outcome)} ({result_mult})\n"
@@ -253,8 +268,15 @@ async def handle_message(event):
             f"{breakdown_lines}\n"
             f"🔗 Source Link: {msg_link}"
         )
-        print(prediction_text, flush=True)
-        await send_to_destination(dest_chat_id, prediction_text)
+
+        dest_chat_id = CHANNEL_MAP.get(chat_id)
+        tasks = []
+        if PREDICTION_TARGET in ("dest_channel", "both") and dest_chat_id:
+            tasks.append(send_as_bot(dest_chat_id, prediction_text))
+        if PREDICTION_TARGET in ("alert_chat", "both"):
+            tasks.append(send_as_bot(ALERT_CHAT_ID, prediction_text))
+        if tasks:
+            await asyncio.gather(*tasks)
     except Exception:
         print("Error handling incoming message:", flush=True)
         traceback.print_exc()
@@ -267,11 +289,11 @@ async def main():
         raise RuntimeError(
             "SESSION_STRING is invalid or expired. Generate a new StringSession and redeploy."
         )
-    print("Userbot authorized. Loading dialogs to warm up channel cache...", flush=True)
+    print("Userbot authorized. Loading dialogs...", flush=True)
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
     print(
-        f"Userbot ready (mode={PREDICTION_MODE}): posting DIRECT predictions to each mapped destination channel (WAT)...",
+        f"Userbot ready (mode={PREDICTION_MODE}, target={PREDICTION_TARGET}, only_direct={POST_ONLY_DIRECT})...",
         flush=True,
     )
     await client.run_until_disconnected()
