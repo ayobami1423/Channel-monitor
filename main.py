@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import re
 from threading import Thread
+import traceback
 from flask import Flask
 import httpx
 from telethon import TelegramClient, events
@@ -105,10 +106,6 @@ def build_message_link(chat, message_id: int) -> str:
 
 
 def compute_transition_probs(seq: list[str], last_outcome: str) -> dict[str, float]:
-    """
-    Computes P(next_outcome | last_outcome) with Laplace smoothing across OUTCOME_LABELS.
-    Falls back to overall outcome frequency if last_outcome has few transitions.
-    """
     trans_counts: Counter[str] = Counter()
     overall_counts: Counter[str] = Counter(seq)
 
@@ -124,7 +121,6 @@ def compute_transition_probs(seq: list[str], last_outcome: str) -> dict[str, flo
     for label in OUTCOME_LABELS:
         p_trans = (trans_counts[label] + 0.5) / (total_trans + 0.5 * k)
         p_overall = (overall_counts[label] + 0.5) / (total_overall + 0.5 * k)
-        # Weight transition history more heavily as sample count grows
         alpha = min(0.85, total_trans / (total_trans + 10.0))
         probs[label] = alpha * p_trans + (1.0 - alpha) * p_overall
 
@@ -132,10 +128,6 @@ def compute_transition_probs(seq: list[str], last_outcome: str) -> dict[str, flo
 
 
 def compute_overdue_multipliers(seq: list[str]) -> dict[str, float]:
-    """
-    Computes a mild boost (0.85x to 1.25x) based on how many wins ago each outcome
-    last appeared relative to its average interval in seq.
-    """
     n = len(seq)
     if n < 10:
         return {label: 1.0 for label in OUTCOME_LABELS}
@@ -148,31 +140,24 @@ def compute_overdue_multipliers(seq: list[str]) -> dict[str, float]:
             multipliers[label] = 1.05
             continue
         expected_gap = n / freq
-        # Distance since last occurrence
         gap = 0
         for item in reversed(seq):
             if item == label:
                 break
             gap += 1
         ratio = gap / max(expected_gap, 1.0)
-        # Clamp boost so rare outcomes (M4/M5) don't unrealistically dominate DIRECT/M1
         multipliers[label] = max(0.85, min(1.25, 0.90 + 0.15 * ratio))
 
     return multipliers
 
 
 def predict_next_outcome(chat_id: int) -> tuple[str, dict[str, float], int]:
-    """
-    Blends this channel's transition + gap probabilities (70%) with all 10 source
-    channels combined (30%) to predict the next win outcome.
-    """
     local_seq = list(channel_history[chat_id])
     last_outcome = local_seq[-1]
 
     local_probs = compute_transition_probs(local_seq, last_outcome)
     local_gap = compute_overdue_multipliers(local_seq)
 
-    # Global transition pool across all 10 source channels
     global_weighted: Counter[str] = Counter()
     total_global_samples = 0
     for cid, hist in channel_history.items():
@@ -233,11 +218,11 @@ async def preload_channel_histories():
     for chat_id in SOURCE_CHANNELS:
         loaded: list[str] = []
         try:
-            async for msg in client.iter_messages(chat_id, limit=HISTORY_SCAN_LIMIT):
+            entity = await client.get_entity(chat_id)
+            async for msg in client.iter_messages(entity, limit=HISTORY_SCAN_LIMIT):
                 outcome = parse_outcome(msg.raw_text or "")
                 if outcome:
                     loaded.append(outcome)
-            # iter_messages yields newest -> oldest; reverse to chronological order
             loaded.reverse()
             channel_history[chat_id].extend(loaded)
             print(
@@ -246,11 +231,82 @@ async def preload_channel_histories():
             )
         except Exception as e:
             print(f"Could not preload history for {chat_id}: {e}", flush=True)
+        await asyncio.sleep(0.3)
 
 
 @client.on(events.NewMessage(chats=SOURCE_CHANNELS, incoming=None))
 async def handle_message(event):
-    message_text = (event.raw_text or "").strip()
-    outcome = parse_outcome(message_text)
+    try:
+        message_text = (event.raw_text or "").strip()
+        outcome = parse_outcome(message_text)
 
-    # Ignore every message
+        if outcome is None:
+            return
+
+        chat = await event.get_chat()
+        chat_id = event.chat_id
+        chat_title = getattr(chat, "title", str(chat_id))
+        msg_link = build_message_link(chat, event.id)
+        now_wat = datetime.now(WAT_TZ).strftime("%I:%M %p")
+        result_mult = extract_result_multiplier(message_text)
+
+        channel_history[chat_id].append(outcome)
+        best_code, probs, sample_count = predict_next_outcome(chat_id)
+
+        sorted_probs = sorted(probs.items(), key=lambda x: x[1], reverse=True)
+        breakdown_lines = " | ".join(
+            f"{format_outcome_name(k)}: {v}%" for k, v in sorted_probs
+        )
+        recent_5 = " → ".join(list(channel_history[chat_id])[-5:])
+
+        prediction_text = (
+            f"🔮 NEXT WIN PREDICTION\n"
+            f"Channel: {chat_title}\n"
+            f"Time: {now_wat} WAT\n"
+            f"Latest Win: {format_outcome_name(outcome)} ({result_mult})\n"
+            f"Recent 5: {recent_5}\n"
+            f"🎯 Predicted Next: {format_outcome_name(best_code)} ({probs[best_code]}%)\n"
+            f"📊 Odds Breakdown ({sample_count} wins analyzed):\n"
+            f"{breakdown_lines}\n"
+            f"🔗 Source Link: {msg_link}"
+        )
+        print(prediction_text, flush=True)
+
+        dest_chat_id = CHANNEL_MAP.get(chat_id)
+        if PREDICTION_TARGET in ("alert_chat", "both"):
+            await send_bot_notification(
+                ALERT_CHAT_ID, prediction_text, label="prediction alert"
+            )
+        if PREDICTION_TARGET in ("dest_channel", "both") and dest_chat_id:
+            await send_bot_notification(
+                dest_chat_id, prediction_text, label="destination prediction"
+            )
+    except Exception:
+        print("Error handling incoming message:", flush=True)
+        traceback.print_exc()
+
+
+async def main():
+    print("Starting Telegram userbot...", flush=True)
+    await client.connect()
+    if not await client.is_user_authorized():
+        raise RuntimeError(
+            "SESSION_STRING is invalid or expired. Generate a new StringSession and redeploy."
+        )
+    print("Userbot authorized. Loading dialogs to warm up channel cache...", flush=True)
+    await client.get_dialogs(limit=100)
+    await preload_channel_histories()
+    print(
+        "Userbot ready: analyzing win history across all 10 channels to predict next win (WAT)...",
+        flush=True,
+    )
+    await client.run_until_disconnected()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        print(f"Fatal startup error: {exc}", flush=True)
+        traceback.print_exc()
+        raise
