@@ -44,11 +44,13 @@ ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
 # Where to post: "dest_channel" (each mapped destination), "alert_chat", or "both"
 PREDICTION_TARGET = os.environ.get("PREDICTION_TARGET", "dest_channel").strip().lower()
 
-# "false" = post every win prediction right away; "true" = only post when predicted next win is DIRECT
-POST_ONLY_DIRECT = os.environ.get("POST_ONLY_DIRECT", "false").strip().lower() == "true"
+# "weighted" (probability-weighted range pick) or "top" (highest scored range)
+RANGE_MODE = os.environ.get("RANGE_MODE", "weighted").strip().lower()
 
-# "weighted" (probability-weighted pick) or "top" (highest probability pick)
-PREDICTION_MODE = os.environ.get("PREDICTION_MODE", "weighted").strip().lower()
+# Optional: set "true" only if you want posts when DIRECT is inside the predicted range
+REQUIRE_DIRECT_IN_RANGE = (
+    os.environ.get("REQUIRE_DIRECT_IN_RANGE", "false").strip().lower() == "true"
+)
 
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "300"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "500"))
@@ -106,6 +108,18 @@ def build_message_link(chat_id: int, username: str | None, message_id: int) -> s
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
+def format_outcome_name(code: str) -> str:
+    return "DIRECT" if code == "DIRECT" else f"MARTINGALE {code[1:]}"
+
+
+def format_range_label(start_idx: int, end_idx: int) -> str:
+    start_name = format_outcome_name(OUTCOME_LABELS[start_idx])
+    end_name = format_outcome_name(OUTCOME_LABELS[end_idx])
+    if start_idx == end_idx:
+        return start_name
+    return f"{start_name} to {end_name}"
+
+
 def compute_transition_probs(seq: list[str], last_outcome: str) -> dict[str, float]:
     trans_counts: Counter[str] = Counter()
     overall_counts: Counter[str] = Counter(seq)
@@ -128,7 +142,7 @@ def compute_transition_probs(seq: list[str], last_outcome: str) -> dict[str, flo
     return probs
 
 
-def predict_next_outcome(chat_id: int) -> tuple[str, dict[str, float], int]:
+def compute_outcome_probabilities(chat_id: int) -> tuple[dict[str, float], int]:
     local_seq = list(channel_history[chat_id])
     last_outcome = local_seq[-1]
 
@@ -151,28 +165,57 @@ def predict_next_outcome(chat_id: int) -> tuple[str, dict[str, float], int]:
         p_local = local_probs[label]
         if total_global_samples > 0:
             p_global = global_weighted[label] / total_global_samples
-            combined = 0.75 * p_local + 0.25 * p_global
+            raw_scores[label] = 0.75 * p_local + 0.25 * p_global
         else:
-            combined = p_local
-        raw_scores[label] = combined
+            raw_scores[label] = p_local
 
     total_score = sum(raw_scores.values()) or 1.0
     normalized = {
         label: round((raw_scores[label] / total_score) * 100, 1)
         for label in OUTCOME_LABELS
     }
+    return normalized, len(local_seq)
 
-    if PREDICTION_MODE == "top":
-        picked_label = max(normalized, key=lambda k: normalized[k])
+
+def predict_next_range(
+    chat_id: int,
+) -> tuple[str, list[int], float, dict[str, float], int]:
+    """
+    Scores contiguous outcome ranges (e.g. DIRECT to M2, or M2 to M4) and
+    picks one range cleanly without letting wide ranges drown out focused ranges.
+    """
+    probs, sample_count = compute_outcome_probabilities(chat_id)
+    n = len(OUTCOME_LABELS)
+
+    # Slight compactness factor so 2-3 step ranges stay focused rather than spanning everything
+    width_factor = {
+        1: 0.78,
+        2: 1.00,
+        3: 1.05,
+        4: 0.88,
+        5: 0.65,
+        6: 0.40,
+    }
+
+    candidates: list[tuple[str, list[int], float, float]] = []
+    for start in range(n):
+        for end in range(start, n):
+            span = end - start + 1
+            raw_prob = round(
+                sum(probs[OUTCOME_LABELS[i]] for i in range(start, end + 1)), 1
+            )
+            score = raw_prob * width_factor.get(span, 0.75)
+            label = format_range_label(start, end)
+            candidates.append((label, list(range(start, end + 1)), raw_prob, score))
+
+    if RANGE_MODE == "top":
+        best = max(candidates, key=lambda c: c[3])
     else:
-        weights = [max(raw_scores[label], 0.0) for label in OUTCOME_LABELS]
-        picked_label = random.choices(OUTCOME_LABELS, weights=weights, k=1)[0]
+        weights = [max(c[3], 0.01) for c in candidates]
+        best = random.choices(candidates, weights=weights, k=1)[0]
 
-    return picked_label, normalized, len(local_seq)
-
-
-def format_outcome_name(code: str) -> str:
-    return "DIRECT" if code == "DIRECT" else f"MARTINGALE {code[1:]}"
+    picked_label, indices, picked_prob, _ = best
+    return picked_label, indices, picked_prob, probs, sample_count
 
 
 async def send_as_bot(target_chat_id: int, text: str):
@@ -191,7 +234,7 @@ async def send_as_bot(target_chat_id: int, text: str):
                 flush=True,
             )
         else:
-            print(f"Bot sent prediction to {target_chat_id}", flush=True)
+            print(f"Bot sent range prediction to {target_chat_id}", flush=True)
     except Exception as e:
         print(f"Failed bot send to {target_chat_id}: {e}", flush=True)
 
@@ -241,30 +284,31 @@ async def handle_message(event):
         result_mult = extract_result_multiplier(message_text)
 
         channel_history[chat_id].append(outcome)
-        best_code, probs, sample_count = predict_next_outcome(chat_id)
+        range_label, indices, range_prob, probs, sample_count = predict_next_range(
+            chat_id
+        )
 
         print(
             f"[{chat_title} | {chat_id}] Win={outcome} ({result_mult}) -> "
-            f"Picked: {best_code} ({probs[best_code]}%)",
+            f"Range: {range_label} ({range_prob}%)",
             flush=True,
         )
 
-        if POST_ONLY_DIRECT and best_code != "DIRECT":
+        if REQUIRE_DIRECT_IN_RANGE and 0 not in indices:
             return
 
-        sorted_probs = sorted(probs.items(), key=lambda x: x[1], reverse=True)
         breakdown_lines = " | ".join(
-            f"{format_outcome_name(k)}: {v}%" for k, v in sorted_probs
+            f"{k}: {probs[k]}%" for k in OUTCOME_LABELS
         )
         recent_5 = " → ".join(list(channel_history[chat_id])[-5:])
 
         prediction_text = (
-            f"🔮 PREDICTED NEXT WIN: {format_outcome_name(best_code)} ({probs[best_code]}%)\n"
+            f"🎯 PREDICTED NEXT RANGE: {range_label} ({range_prob}%)\n"
             f"Channel: {chat_title}\n"
             f"Time: {now_wat} WAT\n"
             f"Latest Win: {format_outcome_name(outcome)} ({result_mult})\n"
             f"Recent 5: {recent_5}\n"
-            f"📊 Odds Breakdown ({sample_count} wins analyzed):\n"
+            f"📊 Single Odds ({sample_count} wins):\n"
             f"{breakdown_lines}\n"
             f"🔗 Source Link: {msg_link}"
         )
@@ -293,7 +337,7 @@ async def main():
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
     print(
-        f"Userbot ready (mode={PREDICTION_MODE}, target={PREDICTION_TARGET}, only_direct={POST_ONLY_DIRECT})...",
+        f"Userbot ready (range_mode={RANGE_MODE}, target={PREDICTION_TARGET})...",
         flush=True,
     )
     await client.run_until_disconnected()
