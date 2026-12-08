@@ -1,6 +1,5 @@
 import asyncio
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
 import os
 import re
 from threading import Thread
@@ -61,14 +60,11 @@ CHANNEL_MAP = {
 
 SOURCE_CHANNELS = list(CHANNEL_MAP.keys())
 
-WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
-
 channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
 channel_streak: dict[int, int] = defaultdict(int)
 channel_consecutive_directs: dict[int, int] = defaultdict(int)
-channel_reset_count: dict[int, int] = defaultdict(int)
 
 chat_title_cache: dict[int, str] = {}
 chat_username_cache: dict[int, str | None] = {}
@@ -110,15 +106,12 @@ def format_outcome_name(code: str) -> str:
     return "DIRECT" if code == "DIRECT" else f"MARTINGALE {code[1:]}"
 
 
-def record_outcome_and_streak(
-    chat_id: int, outcome: str
-) -> tuple[bool, bool, int, int, int]:
+def record_outcome_and_streak(chat_id: int, outcome: str) -> tuple[bool, bool, int]:
     """
-    - Appends outcome to channel history.
-    - Increments consecutive_directs on DIRECT; when >= 2, resets streak to 0 and marks reset.
-    - On MARTINGALE (M1..M5), counts as a new streak ONLY if it follows a single DIRECT
-      (consecutive_directs == 1). If 2+ DIRECTs happened in a row, does not count as streak.
-    Returns: (did_reset, counted_streak_now, current_streak, consecutive_directs, total_resets)
+    - Increments consecutive_directs on DIRECT; when >= 2, resets streak to 0 and flags reset.
+    - On MARTINGALE (M1..M5), counts as a new streak ONLY when following a single DIRECT
+      (consecutive_directs == 1).
+    Returns: (did_reset, counted_streak_now, current_streak)
     """
     channel_history[chat_id].append(outcome)
 
@@ -130,20 +123,13 @@ def record_outcome_and_streak(
         if channel_consecutive_directs[chat_id] >= 2:
             did_reset = True
             channel_streak[chat_id] = 0
-            channel_reset_count[chat_id] += 1
     else:
         if channel_consecutive_directs[chat_id] == 1:
             channel_streak[chat_id] += 1
             counted_streak = True
         channel_consecutive_directs[chat_id] = 0
 
-    return (
-        did_reset,
-        counted_streak,
-        channel_streak[chat_id],
-        channel_consecutive_directs[chat_id],
-        channel_reset_count[chat_id],
-    )
+    return did_reset, counted_streak, channel_streak[chat_id]
 
 
 async def send_as_bot(target_chat_id: int, text: str):
@@ -161,7 +147,7 @@ async def send_as_bot(target_chat_id: int, text: str):
                 flush=True,
             )
         else:
-            print(f"Bot sent streak report to {target_chat_id}", flush=True)
+            print(f"Bot sent update to {target_chat_id}", flush=True)
     except Exception as e:
         print(f"Failed bot send to {target_chat_id}: {e}", flush=True)
 
@@ -186,7 +172,7 @@ async def preload_channel_histories():
                 record_outcome_and_streak(chat_id, item)
             print(
                 f"Preloaded {len(loaded)} wins for [{chat_title_cache[chat_id]} | {chat_id}] "
-                f"(streak={channel_streak[chat_id]}, resets={channel_reset_count[chat_id]})",
+                f"(streak={channel_streak[chat_id]})",
                 flush=True,
             )
         except Exception as e:
@@ -211,36 +197,29 @@ async def handle_message(event):
         chat_title = chat_title_cache.get(chat_id) or str(chat_id)
         username = chat_username_cache.get(chat_id)
         msg_link = build_message_link(chat_id, username, event.id)
-        now_wat = datetime.now(WAT_TZ).strftime("%I:%M %p")
         result_mult = extract_result_multiplier(message_text)
 
-        did_reset, counted_streak, streak_val, consec_dirs, total_resets = (
-            record_outcome_and_streak(chat_id, outcome)
+        did_reset, counted_streak, streak_val = record_outcome_and_streak(
+            chat_id, outcome
         )
 
-        recent_5 = " → ".join(list(channel_history[chat_id])[-5:])
+        # Only post when a new streak is counted or a reset happens
+        if not did_reset and not counted_streak:
+            return
 
         if did_reset:
-            event_note = "🔄 RESET (2+ DIRECTs in a row → streak=0)"
-        elif counted_streak:
-            event_note = f"🔥 NEW STREAK #{streak_val} (Martingale after single DIRECT)"
+            status_line = "🔄 RESET → Streak: 0"
         else:
-            event_note = "⏳ Waiting / No new streak"
+            status_line = f"🔥 STREAK #{streak_val}"
 
         report_text = (
             f"📌 Channel: {chat_title}\n"
-            f"🕒 Time: {now_wat} WAT\n"
             f"🏆 Result: {format_outcome_name(outcome)} ({result_mult})\n"
-            f"{event_note}\n"
-            f"📈 Streak: {streak_val} | Resets: {total_resets} | Directs in row: {consec_dirs}\n"
-            f"🧾 Recent 5: {recent_5}\n"
+            f"{status_line}\n"
             f"🔗 Source Link: {msg_link}"
         )
 
-        print(
-            f"[{chat_title}] {format_outcome_name(outcome)} | streak={streak_val} | resets={total_resets}",
-            flush=True,
-        )
+        print(f"[{chat_title}] {status_line}", flush=True)
 
         targets: list[int] = []
         if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
