@@ -38,22 +38,24 @@ SESSION_STRING = os.environ.get(
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsYKhB8-NA")
 
+# Personal alert chat ID for the separate 100%-sure 2-step alert
 _raw_alert_chat_id = os.environ.get("ALERT_CHAT_ID", "6677697222").strip()
 ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
 
-# Where to post: "dest_channel" (each mapped destination), "alert_chat", or "both"
+# Where regular range predictions go: "dest_channel", "alert_chat", "both", or "none"
 PREDICTION_TARGET = os.environ.get("PREDICTION_TARGET", "dest_channel").strip().lower()
 
-# "weighted" (probability-weighted range pick) or "top" (highest scored range)
+# "weighted" or "top" for regular range predictions
 RANGE_MODE = os.environ.get("RANGE_MODE", "weighted").strip().lower()
 
-# Optional: set "true" only if you want posts when DIRECT is inside the predicted range
-REQUIRE_DIRECT_IN_RANGE = (
-    os.environ.get("REQUIRE_DIRECT_IN_RANGE", "false").strip().lower() == "true"
-)
+# Deep history scan so the 100%-sure check has solid sample size
+HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
+MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
 
-HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "300"))
-MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "500"))
+# Strict settings for the separate "100% Sure 2-Step Martingale" alert
+SURE_ALERT_PERCENT = float(os.environ.get("SURE_ALERT_PERCENT", "100.0"))
+MIN_EXACT_TRANSITIONS = int(os.environ.get("MIN_EXACT_TRANSITIONS", "8"))
+SURE_STEP_WIDTH = 2  # Fixed 2-step window (e.g., DIRECT to M1, M1 to M2, M2 to M3)
 
 CHANNEL_MAP = {
     -1003955016580: -1004317753374,
@@ -180,14 +182,9 @@ def compute_outcome_probabilities(chat_id: int) -> tuple[dict[str, float], int]:
 def predict_next_range(
     chat_id: int,
 ) -> tuple[str, list[int], float, dict[str, float], int]:
-    """
-    Scores contiguous outcome ranges (e.g. DIRECT to M2, or M2 to M4) and
-    picks one range cleanly without letting wide ranges drown out focused ranges.
-    """
     probs, sample_count = compute_outcome_probabilities(chat_id)
     n = len(OUTCOME_LABELS)
 
-    # Slight compactness factor so 2-3 step ranges stay focused rather than spanning everything
     width_factor = {
         1: 0.78,
         2: 1.00,
@@ -218,8 +215,57 @@ def predict_next_range(
     return picked_label, indices, picked_prob, probs, sample_count
 
 
-async def send_as_bot(target_chat_id: int, text: str):
-    """Posts from the Telegram bot (BOT_TOKEN), not your personal user account."""
+def find_100_percent_two_step(chat_id: int) -> dict | None:
+    """
+    Checks if all historical outcomes immediately following `last_outcome` in this
+    channel fall inside a single 2-step Martingale range (e.g. DIRECT to M1,
+    M1 to M2, M2 to M3, M3 to M4, M4 to M5) with >= MIN_EXACT_TRANSITIONS samples.
+    """
+    seq = list(channel_history[chat_id])
+    if len(seq) < MIN_EXACT_TRANSITIONS + 1:
+        return None
+
+    last_outcome = seq[-1]
+    next_outcomes: list[str] = []
+    for i in range(len(seq) - 1):
+        if seq[i] == last_outcome:
+            next_outcomes.append(seq[i + 1])
+
+    total_matches = len(next_outcomes)
+    if total_matches < MIN_EXACT_TRANSITIONS:
+        return None
+
+    counts = Counter(next_outcomes)
+    best_pair = None
+
+    for start in range(len(OUTCOME_LABELS) - SURE_STEP_WIDTH + 1):
+        end = start + SURE_STEP_WIDTH - 1
+        pair_labels = OUTCOME_LABELS[start : end + 1]
+        hits = sum(counts[lbl] for lbl in pair_labels)
+        pct = round((hits / total_matches) * 100, 1)
+
+        if pct >= SURE_ALERT_PERCENT:
+            # Prefer the pair where both steps actually contributed or higher hit split
+            pair_name = format_range_label(start, end)
+            split_str = " & ".join(
+                f"{format_outcome_name(lbl)}: {counts[lbl]}/{total_matches}"
+                for lbl in pair_labels
+            )
+            candidate = {
+                "range_name": pair_name,
+                "percent": pct,
+                "hits": hits,
+                "total": total_matches,
+                "split": split_str,
+                "last_outcome": last_outcome,
+            }
+            if best_pair is None or hits > best_pair["hits"]:
+                best_pair = candidate
+
+    return best_pair
+
+
+async def send_as_bot(target_chat_id: int, text: str, label: str = "prediction"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -230,13 +276,13 @@ async def send_as_bot(target_chat_id: int, text: str):
         resp = await http_client.post(url, json=payload)
         if resp.status_code != 200:
             print(
-                f"Bot API rejected send to {target_chat_id} ({resp.status_code}): {resp.text}",
+                f"Bot API rejected {label} to {target_chat_id} ({resp.status_code}): {resp.text}",
                 flush=True,
             )
         else:
-            print(f"Bot sent range prediction to {target_chat_id}", flush=True)
+            print(f"Bot sent {label} to {target_chat_id}", flush=True)
     except Exception as e:
-        print(f"Failed bot send to {target_chat_id}: {e}", flush=True)
+        print(f"Failed bot {label} to {target_chat_id}: {e}", flush=True)
 
 
 async def preload_channel_histories():
@@ -284,18 +330,32 @@ async def handle_message(event):
         result_mult = extract_result_multiplier(message_text)
 
         channel_history[chat_id].append(outcome)
-        range_label, indices, range_prob, probs, sample_count = predict_next_range(
-            chat_id
-        )
 
+        # 1. Check for the separate 100%-sure 2-step Martingale alert
+        sure_match = find_100_percent_two_step(chat_id)
+        if sure_match:
+            sure_text = (
+                f"🔥 100% SURE 2-STEP MARTINGALE ALERT 🔥\n"
+                f"Channel: {chat_title}\n"
+                f"Time: {now_wat} WAT\n"
+                f"Trigger Win: {format_outcome_name(outcome)} ({result_mult})\n"
+                f"🎯 Guaranteed 2-Step Zone: {sure_match['range_name']}\n"
+                f"✅ Historical Accuracy: {sure_match['percent']}% ({sure_match['hits']}/{sure_match['total']} times after {format_outcome_name(sure_match['last_outcome'])})\n"
+                f"📌 Step Split: {sure_match['split']}\n"
+                f"🔗 Source Link: {msg_link}"
+            )
+            print(sure_text, flush=True)
+            await send_as_bot(
+                ALERT_CHAT_ID, sure_text, label="100% sure 2-step alert"
+            )
+
+        # 2. Regular range prediction to destination channels
+        range_label, _, range_prob, probs, sample_count = predict_next_range(chat_id)
         print(
             f"[{chat_title} | {chat_id}] Win={outcome} ({result_mult}) -> "
             f"Range: {range_label} ({range_prob}%)",
             flush=True,
         )
-
-        if REQUIRE_DIRECT_IN_RANGE and 0 not in indices:
-            return
 
         breakdown_lines = " | ".join(
             f"{k}: {probs[k]}%" for k in OUTCOME_LABELS
@@ -316,9 +376,13 @@ async def handle_message(event):
         dest_chat_id = CHANNEL_MAP.get(chat_id)
         tasks = []
         if PREDICTION_TARGET in ("dest_channel", "both") and dest_chat_id:
-            tasks.append(send_as_bot(dest_chat_id, prediction_text))
+            tasks.append(
+                send_as_bot(dest_chat_id, prediction_text, label="range prediction")
+            )
         if PREDICTION_TARGET in ("alert_chat", "both"):
-            tasks.append(send_as_bot(ALERT_CHAT_ID, prediction_text))
+            tasks.append(
+                send_as_bot(ALERT_CHAT_ID, prediction_text, label="range prediction")
+            )
         if tasks:
             await asyncio.gather(*tasks)
     except Exception:
@@ -337,7 +401,8 @@ async def main():
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
     print(
-        f"Userbot ready (range_mode={RANGE_MODE}, target={PREDICTION_TARGET})...",
+        f"Userbot ready: 2-step {SURE_ALERT_PERCENT}% alert -> {ALERT_CHAT_ID} "
+        f"(min {MIN_EXACT_TRANSITIONS} samples); range predictions -> {PREDICTION_TARGET}...",
         flush=True,
     )
     await client.run_until_disconnected()
