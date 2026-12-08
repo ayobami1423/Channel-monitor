@@ -74,10 +74,6 @@ http_client = httpx.AsyncClient(timeout=10.0)
 
 
 def parse_outcome(text: str) -> str | None:
-    """
-    Extracts win outcome ('DIRECT', 'M1'..'M5') ONLY from result win messages.
-    Ignores all other messages.
-    """
     if not text:
         return None
     if "YOU WON!" not in text and "MEGA WIN!" not in text:
@@ -107,12 +103,6 @@ def format_outcome_name(code: str) -> str:
 
 
 def record_outcome_and_streak(chat_id: int, outcome: str) -> tuple[bool, bool, int]:
-    """
-    - Increments consecutive_directs on DIRECT; when >= 2, resets streak to 0 and flags reset.
-    - On MARTINGALE (M1..M5), counts as a new streak ONLY when following a single DIRECT
-      (consecutive_directs == 1).
-    Returns: (did_reset, counted_streak_now, current_streak)
-    """
     channel_history[chat_id].append(outcome)
 
     did_reset = False
@@ -188,7 +178,6 @@ async def handle_message(event):
         message_text = (event.raw_text or "").strip()
         outcome = parse_outcome(message_text)
 
-        # Ignore all non-result messages
         if outcome is None:
             return
 
@@ -203,7 +192,6 @@ async def handle_message(event):
             chat_id, outcome
         )
 
-        # Only post when a new streak is counted or a reset happens
         if not did_reset and not counted_streak:
             return
 
