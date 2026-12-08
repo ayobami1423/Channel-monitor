@@ -38,24 +38,22 @@ SESSION_STRING = os.environ.get(
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsYKhB8-NA")
 
-# Personal alert chat ID for the separate 100%-sure 2-step alert
 _raw_alert_chat_id = os.environ.get("ALERT_CHAT_ID", "6677697222").strip()
 ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
 
-# Where regular range predictions go: "dest_channel", "alert_chat", "both", or "none"
+# Where to send each channel's message: "dest_channel" (mapped destination), "alert_chat", or "both"
 PREDICTION_TARGET = os.environ.get("PREDICTION_TARGET", "dest_channel").strip().lower()
 
-# "weighted" or "top" for regular range predictions
+# "weighted" or "top" for range predictions
 RANGE_MODE = os.environ.get("RANGE_MODE", "weighted").strip().lower()
 
-# Deep history scan so the 100%-sure check has solid sample size
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
 
-# Strict settings for the separate "100% Sure 2-Step Martingale" alert
+# Strict 2-step 100% alert settings
 SURE_ALERT_PERCENT = float(os.environ.get("SURE_ALERT_PERCENT", "100.0"))
 MIN_EXACT_TRANSITIONS = int(os.environ.get("MIN_EXACT_TRANSITIONS", "8"))
-SURE_STEP_WIDTH = 2  # Fixed 2-step window (e.g., DIRECT to M1, M1 to M2, M2 to M3)
+SURE_STEP_WIDTH = 2
 
 CHANNEL_MAP = {
     -1003955016580: -1004317753374,
@@ -78,6 +76,10 @@ WAT_TZ = timezone(timedelta(hours=1))  # Nigeria time (UTC+1)
 channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
+channel_streak: dict[int, int] = defaultdict(int)
+channel_consecutive_directs: dict[int, int] = defaultdict(int)
+channel_reset_count: dict[int, int] = defaultdict(int)
+
 chat_title_cache: dict[int, str] = {}
 chat_username_cache: dict[int, str | None] = {}
 
@@ -86,6 +88,10 @@ http_client = httpx.AsyncClient(timeout=10.0)
 
 
 def parse_outcome(text: str) -> str | None:
+    """
+    Extracts win outcome ('DIRECT', 'M1'..'M5') ONLY from result win messages.
+    Ignores all other messages.
+    """
     if not text:
         return None
     if "YOU WON!" not in text and "MEGA WIN!" not in text:
@@ -120,6 +126,40 @@ def format_range_label(start_idx: int, end_idx: int) -> str:
     if start_idx == end_idx:
         return start_name
     return f"{start_name} to {end_name}"
+
+
+def record_outcome_and_streak(chat_id: int, outcome: str) -> tuple[bool, bool, int, int, int]:
+    """
+    - Appends outcome to channel history.
+    - Increments consecutive_directs on DIRECT; when >= 2, resets streak to 0 and marks reset.
+    - On MARTINGALE (M1..M5), counts as a new streak ONLY if it follows a single DIRECT
+      (consecutive_directs == 1). If 2+ DIRECTs happened in a row, does not count as streak.
+    Returns: (did_reset, counted_streak_now, current_streak, consecutive_directs, total_resets)
+    """
+    channel_history[chat_id].append(outcome)
+
+    did_reset = False
+    counted_streak = False
+
+    if outcome == "DIRECT":
+        channel_consecutive_directs[chat_id] += 1
+        if channel_consecutive_directs[chat_id] >= 2:
+            did_reset = True
+            channel_streak[chat_id] = 0
+            channel_reset_count[chat_id] += 1
+    else:
+        if channel_consecutive_directs[chat_id] == 1:
+            channel_streak[chat_id] += 1
+            counted_streak = True
+        channel_consecutive_directs[chat_id] = 0
+
+    return (
+        did_reset,
+        counted_streak,
+        channel_streak[chat_id],
+        channel_consecutive_directs[chat_id],
+        channel_reset_count[chat_id],
+    )
 
 
 def compute_transition_probs(seq: list[str], last_outcome: str) -> dict[str, float]:
@@ -216,11 +256,6 @@ def predict_next_range(
 
 
 def find_100_percent_two_step(chat_id: int) -> dict | None:
-    """
-    Checks if all historical outcomes immediately following `last_outcome` in this
-    channel fall inside a single 2-step Martingale range (e.g. DIRECT to M1,
-    M1 to M2, M2 to M3, M3 to M4, M4 to M5) with >= MIN_EXACT_TRANSITIONS samples.
-    """
     seq = list(channel_history[chat_id])
     if len(seq) < MIN_EXACT_TRANSITIONS + 1:
         return None
@@ -245,7 +280,6 @@ def find_100_percent_two_step(chat_id: int) -> dict | None:
         pct = round((hits / total_matches) * 100, 1)
 
         if pct >= SURE_ALERT_PERCENT:
-            # Prefer the pair where both steps actually contributed or higher hit split
             pair_name = format_range_label(start, end)
             split_str = " & ".join(
                 f"{format_outcome_name(lbl)}: {counts[lbl]}/{total_matches}"
@@ -265,7 +299,7 @@ def find_100_percent_two_step(chat_id: int) -> dict | None:
     return best_pair
 
 
-async def send_as_bot(target_chat_id: int, text: str, label: str = "prediction"):
+async def send_as_bot(target_chat_id: int, text: str, label: str = "message"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -301,9 +335,11 @@ async def preload_channel_histories():
                 if outcome:
                     loaded.append(outcome)
             loaded.reverse()
-            channel_history[chat_id].extend(loaded)
+            for item in loaded:
+                record_outcome_and_streak(chat_id, item)
             print(
-                f"Preloaded {len(loaded)} wins for [{chat_title_cache[chat_id]} | {chat_id}]",
+                f"Preloaded {len(loaded)} wins for [{chat_title_cache[chat_id]} | {chat_id}] "
+                f"(streak={channel_streak[chat_id]}, resets={channel_reset_count[chat_id]})",
                 flush=True,
             )
         except Exception as e:
@@ -319,19 +355,60 @@ async def handle_message(event):
         message_text = (event.raw_text or "").strip()
         outcome = parse_outcome(message_text)
 
+        # Ignore all non-result messages
         if outcome is None:
             return
 
         chat_id = event.chat_id
+        dest_chat_id = CHANNEL_MAP.get(chat_id)
         chat_title = chat_title_cache.get(chat_id) or str(chat_id)
         username = chat_username_cache.get(chat_id)
         msg_link = build_message_link(chat_id, username, event.id)
         now_wat = datetime.now(WAT_TZ).strftime("%I:%M %p")
         result_mult = extract_result_multiplier(message_text)
 
-        channel_history[chat_id].append(outcome)
+        did_reset, counted_streak, streak_val, consec_dirs, total_resets = (
+            record_outcome_and_streak(chat_id, outcome)
+        )
 
-        # 1. Check for the separate 100%-sure 2-step Martingale alert
+        range_label, _, range_prob, probs, sample_count = predict_next_range(chat_id)
+        breakdown_lines = " | ".join(f"{k}: {probs[k]}%" for k in OUTCOME_LABELS)
+        recent_5 = " → ".join(list(channel_history[chat_id])[-5:])
+
+        status_line = (
+            "🔄 RESET (2+ DIRECTs in a row → streak=0)"
+            if did_reset
+            else (
+                f"🔥 NEW STREAK #{streak_val} (Martingale after single DIRECT)"
+                if counted_streak
+                else f"📊 Streak: {streak_val} | Resets: {total_resets} | Directs in row: {consec_dirs}"
+            )
+        )
+
+        prediction_text = (
+            f"🎯 PREDICTED NEXT RANGE: {range_label} ({range_prob}%)\n"
+            f"Channel: {chat_title}\n"
+            f"Time: {now_wat} WAT\n"
+            f"Latest Win: {format_outcome_name(outcome)} ({result_mult})\n"
+            f"{status_line}\n"
+            f"Recent 5: {recent_5}\n"
+            f"📊 Single Odds ({sample_count} wins):\n"
+            f"{breakdown_lines}\n"
+            f"🔗 Source Link: {msg_link}"
+        )
+
+        targets: list[int] = []
+        if PREDICTION_TARGET in ("dest_channel", "both") and dest_chat_id:
+            targets.append(dest_chat_id)
+        if PREDICTION_TARGET in ("alert_chat", "both"):
+            if ALERT_CHAT_ID not in targets:
+                targets.append(ALERT_CHAT_ID)
+
+        tasks = [
+            send_as_bot(t_id, prediction_text, label="range prediction")
+            for t_id in targets
+        ]
+
         sure_match = find_100_percent_two_step(chat_id)
         if sure_match:
             sure_text = (
@@ -339,50 +416,16 @@ async def handle_message(event):
                 f"Channel: {chat_title}\n"
                 f"Time: {now_wat} WAT\n"
                 f"Trigger Win: {format_outcome_name(outcome)} ({result_mult})\n"
-                f"🎯 Guaranteed 2-Step Zone: {sure_match['range_name']}\n"
-                f"✅ Historical Accuracy: {sure_match['percent']}% ({sure_match['hits']}/{sure_match['total']} times after {format_outcome_name(sure_match['last_outcome'])})\n"
-                f"📌 Step Split: {sure_match['split']}\n"
+                f"🎯 2-Step Zone: {sure_match['range_name']}\n"
+                f"✅ History Match: {sure_match['percent']}% ({sure_match['hits']}/{sure_match['total']} after {format_outcome_name(sure_match['last_outcome'])})\n"
+                f"📌 Split: {sure_match['split']}\n"
                 f"🔗 Source Link: {msg_link}"
             )
-            print(sure_text, flush=True)
-            await send_as_bot(
-                ALERT_CHAT_ID, sure_text, label="100% sure 2-step alert"
-            )
+            for t_id in targets:
+                tasks.append(
+                    send_as_bot(t_id, sure_text, label="100% sure 2-step alert")
+                )
 
-        # 2. Regular range prediction to destination channels
-        range_label, _, range_prob, probs, sample_count = predict_next_range(chat_id)
-        print(
-            f"[{chat_title} | {chat_id}] Win={outcome} ({result_mult}) -> "
-            f"Range: {range_label} ({range_prob}%)",
-            flush=True,
-        )
-
-        breakdown_lines = " | ".join(
-            f"{k}: {probs[k]}%" for k in OUTCOME_LABELS
-        )
-        recent_5 = " → ".join(list(channel_history[chat_id])[-5:])
-
-        prediction_text = (
-            f"🎯 PREDICTED NEXT RANGE: {range_label} ({range_prob}%)\n"
-            f"Channel: {chat_title}\n"
-            f"Time: {now_wat} WAT\n"
-            f"Latest Win: {format_outcome_name(outcome)} ({result_mult})\n"
-            f"Recent 5: {recent_5}\n"
-            f"📊 Single Odds ({sample_count} wins):\n"
-            f"{breakdown_lines}\n"
-            f"🔗 Source Link: {msg_link}"
-        )
-
-        dest_chat_id = CHANNEL_MAP.get(chat_id)
-        tasks = []
-        if PREDICTION_TARGET in ("dest_channel", "both") and dest_chat_id:
-            tasks.append(
-                send_as_bot(dest_chat_id, prediction_text, label="range prediction")
-            )
-        if PREDICTION_TARGET in ("alert_chat", "both"):
-            tasks.append(
-                send_as_bot(ALERT_CHAT_ID, prediction_text, label="range prediction")
-            )
         if tasks:
             await asyncio.gather(*tasks)
     except Exception:
@@ -401,8 +444,7 @@ async def main():
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
     print(
-        f"Userbot ready: 2-step {SURE_ALERT_PERCENT}% alert -> {ALERT_CHAT_ID} "
-        f"(min {MIN_EXACT_TRANSITIONS} samples); range predictions -> {PREDICTION_TARGET}...",
+        f"Userbot ready (range_mode={RANGE_MODE}, target={PREDICTION_TARGET})...",
         flush=True,
     )
     await client.run_until_disconnected()
