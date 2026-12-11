@@ -59,8 +59,6 @@ CHANNEL_MAP = {
 }
 
 SOURCE_CHANNELS = list(CHANNEL_MAP.keys())
-DEST_CHANNELS = set(CHANNEL_MAP.values())
-DEST_TO_SOURCE = {dest_id: src_id for src_id, dest_id in CHANNEL_MAP.items()}
 
 channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
@@ -78,6 +76,10 @@ http_client = httpx.AsyncClient(timeout=10.0)
 
 
 def parse_outcome(text: str) -> str | None:
+    """
+    Extracts win outcome ('DIRECT', 'M1'..'M5') ONLY from result win messages.
+    Ignores all other messages.
+    """
     if not text:
         return None
     if "YOU WON!" not in text and "MEGA WIN!" not in text:
@@ -110,7 +112,10 @@ def record_outcome_and_streak(
     chat_id: int, outcome: str
 ) -> tuple[bool, bool, bool, int]:
     """
-    Updates history, consecutive DIRECTs, and streak.
+    - 2nd consecutive DIRECT triggers a reset (did_reset=True, streak=0).
+    - 3rd+ consecutive DIRECTs are ignored as resets (did_reset=False, streak=0).
+    - A MARTINGALE (M1..M5) counts as a new streak only when following a single DIRECT
+      (consecutive_directs == 1).
     Returns: (did_reset, counted_streak_now, is_first_reset_after_streak, current_streak)
     """
     channel_history[chat_id].append(outcome)
@@ -121,9 +126,9 @@ def record_outcome_and_streak(
 
     if outcome == "DIRECT":
         channel_consecutive_directs[chat_id] += 1
-        if channel_consecutive_directs[chat_id] >= 2:
+        channel_streak[chat_id] = 0
+        if channel_consecutive_directs[chat_id] == 2:
             did_reset = True
-            channel_streak[chat_id] = 0
             if channel_armed_for_first_reset[chat_id]:
                 first_reset_after_streak = True
                 channel_armed_for_first_reset[chat_id] = False
@@ -192,48 +197,13 @@ async def preload_channel_histories():
         await asyncio.sleep(0.15)
 
 
-@client.on(events.NewMessage(chats=DEST_CHANNELS, incoming=None))
-async def monitor_destination_channel(event):
-    """
-    Monitors destination channels for reset messages posted after a streak and
-    alerts ALERT_CHAT_ID only on the first reset after a streak.
-    """
-    try:
-        text = (event.raw_text or "").strip()
-        if "🔄 RESET" not in text:
-            return
-
-        dest_id = event.chat_id
-        src_id = DEST_TO_SOURCE.get(dest_id)
-        if src_id is None:
-            return
-
-        if not channel_armed_for_first_reset[src_id]:
-            return
-
-        channel_armed_for_first_reset[src_id] = False
-        src_title = chat_title_cache.get(src_id) or str(src_id)
-        dest_username = chat_username_cache.get(dest_id)
-        dest_link = build_message_link(dest_id, dest_username, event.id)
-
-        alert_text = (
-            f"🚨 FIRST RESET AFTER STREAK\n"
-            f"📌 Channel: {src_title}\n"
-            f"🔄 Reset Message: {text.splitlines()[0]}\n"
-            f"🔗 Destination Link: {dest_link}"
-        )
-        await send_as_bot(ALERT_CHAT_ID, alert_text, label="first-reset alert")
-    except Exception:
-        print("Error monitoring destination channel:", flush=True)
-        traceback.print_exc()
-
-
 @client.on(events.NewMessage(chats=SOURCE_CHANNELS, incoming=None))
 async def handle_message(event):
     try:
         message_text = (event.raw_text or "").strip()
         outcome = parse_outcome(message_text)
 
+        # Ignore all non-result messages
         if outcome is None:
             return
 
@@ -248,6 +218,7 @@ async def handle_message(event):
             record_outcome_and_streak(chat_id, outcome)
         )
 
+        # Only post when a new streak is counted or the 2nd consecutive DIRECT reset happens
         if not did_reset and not counted_streak:
             return
 
@@ -272,7 +243,6 @@ async def handle_message(event):
             tasks.append(send_as_bot(ALERT_CHAT_ID, report_text, label="channel update"))
 
         if first_reset_after_streak:
-            channel_armed_for_first_reset[chat_id] = False
             reset_alert = (
                 f"🚨 FIRST RESET AFTER STREAK\n"
                 f"📌 Channel: {chat_title}\n"
@@ -301,7 +271,10 @@ async def main():
     print("Userbot authorized. Loading dialogs...", flush=True)
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
-    print(f"Userbot ready (target={REPORT_TARGET}, alert_chat={ALERT_CHAT_ID})...", flush=True)
+    print(
+        f"Userbot ready (target={REPORT_TARGET}, alert_chat={ALERT_CHAT_ID})...",
+        flush=True,
+    )
     await client.run_until_disconnected()
 
 
