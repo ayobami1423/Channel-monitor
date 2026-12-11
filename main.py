@@ -39,7 +39,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsY
 _raw_alert_chat_id = os.environ.get("ALERT_CHAT_ID", "6677697222").strip()
 ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
 
-# Where to send updates: "dest_channel" (each mapped destination), "alert_chat", or "both"
+# Where streak/reset channel updates go: "dest_channel" (each mapped destination), "alert_chat", or "both"
 REPORT_TARGET = os.environ.get("REPORT_TARGET", "dest_channel").strip().lower()
 
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
@@ -59,12 +59,16 @@ CHANNEL_MAP = {
 }
 
 SOURCE_CHANNELS = list(CHANNEL_MAP.keys())
+DEST_CHANNELS = set(CHANNEL_MAP.values())
+DEST_TO_SOURCE = {dest_id: src_id for src_id, dest_id in CHANNEL_MAP.items()}
 
 channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
 channel_streak: dict[int, int] = defaultdict(int)
 channel_consecutive_directs: dict[int, int] = defaultdict(int)
+# Armed when a streak occurs; fires once on the first reset after that streak, then disarms
+channel_armed_for_first_reset: dict[int, bool] = defaultdict(bool)
 
 chat_title_cache: dict[int, str] = {}
 chat_username_cache: dict[int, str | None] = {}
@@ -102,27 +106,43 @@ def format_outcome_name(code: str) -> str:
     return "DIRECT" if code == "DIRECT" else f"MARTINGALE {code[1:]}"
 
 
-def record_outcome_and_streak(chat_id: int, outcome: str) -> tuple[bool, bool, int]:
+def record_outcome_and_streak(
+    chat_id: int, outcome: str
+) -> tuple[bool, bool, bool, int]:
+    """
+    Updates history, consecutive DIRECTs, and streak.
+    Returns: (did_reset, counted_streak_now, is_first_reset_after_streak, current_streak)
+    """
     channel_history[chat_id].append(outcome)
 
     did_reset = False
     counted_streak = False
+    first_reset_after_streak = False
 
     if outcome == "DIRECT":
         channel_consecutive_directs[chat_id] += 1
         if channel_consecutive_directs[chat_id] >= 2:
             did_reset = True
             channel_streak[chat_id] = 0
+            if channel_armed_for_first_reset[chat_id]:
+                first_reset_after_streak = True
+                channel_armed_for_first_reset[chat_id] = False
     else:
         if channel_consecutive_directs[chat_id] == 1:
             channel_streak[chat_id] += 1
             counted_streak = True
+            channel_armed_for_first_reset[chat_id] = True
         channel_consecutive_directs[chat_id] = 0
 
-    return did_reset, counted_streak, channel_streak[chat_id]
+    return (
+        did_reset,
+        counted_streak,
+        first_reset_after_streak,
+        channel_streak[chat_id],
+    )
 
 
-async def send_as_bot(target_chat_id: int, text: str):
+async def send_as_bot(target_chat_id: int, text: str, label: str = "update"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -133,13 +153,13 @@ async def send_as_bot(target_chat_id: int, text: str):
         resp = await http_client.post(url, json=payload)
         if resp.status_code != 200:
             print(
-                f"Bot API rejected send to {target_chat_id} ({resp.status_code}): {resp.text}",
+                f"Bot API rejected {label} to {target_chat_id} ({resp.status_code}): {resp.text}",
                 flush=True,
             )
         else:
-            print(f"Bot sent update to {target_chat_id}", flush=True)
+            print(f"Bot sent {label} to {target_chat_id}", flush=True)
     except Exception as e:
-        print(f"Failed bot send to {target_chat_id}: {e}", flush=True)
+        print(f"Failed bot {label} to {target_chat_id}: {e}", flush=True)
 
 
 async def preload_channel_histories():
@@ -162,7 +182,7 @@ async def preload_channel_histories():
                 record_outcome_and_streak(chat_id, item)
             print(
                 f"Preloaded {len(loaded)} wins for [{chat_title_cache[chat_id]} | {chat_id}] "
-                f"(streak={channel_streak[chat_id]})",
+                f"(streak={channel_streak[chat_id]}, armed_reset={channel_armed_for_first_reset[chat_id]})",
                 flush=True,
             )
         except Exception as e:
@@ -170,6 +190,42 @@ async def preload_channel_histories():
             chat_username_cache.setdefault(chat_id, None)
             print(f"Could not preload history for {chat_id}: {e}", flush=True)
         await asyncio.sleep(0.15)
+
+
+@client.on(events.NewMessage(chats=DEST_CHANNELS, incoming=None))
+async def monitor_destination_channel(event):
+    """
+    Monitors destination channels for reset messages posted after a streak and
+    alerts ALERT_CHAT_ID only on the first reset after a streak.
+    """
+    try:
+        text = (event.raw_text or "").strip()
+        if "🔄 RESET" not in text:
+            return
+
+        dest_id = event.chat_id
+        src_id = DEST_TO_SOURCE.get(dest_id)
+        if src_id is None:
+            return
+
+        if not channel_armed_for_first_reset[src_id]:
+            return
+
+        channel_armed_for_first_reset[src_id] = False
+        src_title = chat_title_cache.get(src_id) or str(src_id)
+        dest_username = chat_username_cache.get(dest_id)
+        dest_link = build_message_link(dest_id, dest_username, event.id)
+
+        alert_text = (
+            f"🚨 FIRST RESET AFTER STREAK\n"
+            f"📌 Channel: {src_title}\n"
+            f"🔄 Reset Message: {text.splitlines()[0]}\n"
+            f"🔗 Destination Link: {dest_link}"
+        )
+        await send_as_bot(ALERT_CHAT_ID, alert_text, label="first-reset alert")
+    except Exception:
+        print("Error monitoring destination channel:", flush=True)
+        traceback.print_exc()
 
 
 @client.on(events.NewMessage(chats=SOURCE_CHANNELS, incoming=None))
@@ -188,8 +244,8 @@ async def handle_message(event):
         msg_link = build_message_link(chat_id, username, event.id)
         result_mult = extract_result_multiplier(message_text)
 
-        did_reset, counted_streak, streak_val = record_outcome_and_streak(
-            chat_id, outcome
+        did_reset, counted_streak, first_reset_after_streak, streak_val = (
+            record_outcome_and_streak(chat_id, outcome)
         )
 
         if not did_reset and not counted_streak:
@@ -209,15 +265,27 @@ async def handle_message(event):
 
         print(f"[{chat_title}] {status_line}", flush=True)
 
-        targets: list[int] = []
+        tasks = []
         if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
-            targets.append(dest_chat_id)
+            tasks.append(send_as_bot(dest_chat_id, report_text, label="channel update"))
         if REPORT_TARGET in ("alert_chat", "both"):
-            if ALERT_CHAT_ID not in targets:
-                targets.append(ALERT_CHAT_ID)
+            tasks.append(send_as_bot(ALERT_CHAT_ID, report_text, label="channel update"))
 
-        if targets:
-            await asyncio.gather(*(send_as_bot(t_id, report_text) for t_id in targets))
+        if first_reset_after_streak:
+            channel_armed_for_first_reset[chat_id] = False
+            reset_alert = (
+                f"🚨 FIRST RESET AFTER STREAK\n"
+                f"📌 Channel: {chat_title}\n"
+                f"🏆 Result: {format_outcome_name(outcome)} ({result_mult})\n"
+                f"🔄 RESET → Streak: 0\n"
+                f"🔗 Source Link: {msg_link}"
+            )
+            tasks.append(
+                send_as_bot(ALERT_CHAT_ID, reset_alert, label="first-reset alert")
+            )
+
+        if tasks:
+            await asyncio.gather(*tasks)
     except Exception:
         print("Error handling incoming message:", flush=True)
         traceback.print_exc()
@@ -233,7 +301,7 @@ async def main():
     print("Userbot authorized. Loading dialogs...", flush=True)
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
-    print(f"Userbot ready (target={REPORT_TARGET})...", flush=True)
+    print(f"Userbot ready (target={REPORT_TARGET}, alert_chat={ALERT_CHAT_ID})...", flush=True)
     await client.run_until_disconnected()
 
 
